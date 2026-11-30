@@ -33,6 +33,7 @@ import hashlib
 import io
 import os
 import re
+import subprocess
 import sys
 import zipfile
 
@@ -73,6 +74,32 @@ def version_of(manifest, tree=REPO_DIR):
     path = os.path.join(tree, manifest)
     with open(path, encoding='utf-8') as handle:
         return re.search(r'^\s*version="([^"]+)"', handle.read(), re.MULTILINE).group(1)
+
+
+def set_manifest_version(text, version):
+    """Return ``text`` with the add-on's own ``version`` attribute set to ``version``.
+
+    Only the opening ``<addon ...>`` tag is touched: the manifest also carries
+    ``<import addon="xbmc.python" version="3.0.1"/>``, which is Kodi's Python ABI floor and
+    must never move with the add-on's version.
+    """
+    pattern = re.compile(r'(<addon\b[^>]*?\bversion=")([^"]+)(")', re.DOTALL)
+    if not pattern.search(text):
+        return text
+    return pattern.sub(lambda match: '%s%s%s' % (match.group(1), version, match.group(3)),
+                       text, count=1)
+
+
+def set_manifest_news(text, news):
+    """Return ``text`` with the ``<news>`` line replaced by ``news`` (single line)."""
+    if not news:
+        return text
+    cleaned = ' '.join(news.split())[:120]
+    if not re.search(r'<news[^>]*>[^<]*</news>', text):
+        return text
+    return re.sub(r'(<news[^>]*>)[^<]*(</news>)',
+                  lambda match: '%s%s%s' % (match.group(1), cleaned, match.group(2)),
+                  text, count=1)
 
 
 def manifest_block(directory, tree=REPO_DIR, text=None):
@@ -123,6 +150,70 @@ def addons_md5(content):
     return ('%s\n' % hashlib.md5(content).hexdigest()).encode('ascii')
 
 
+#: A commit that ships nothing to the user, or that is the release itself.
+NOT_SHIPPING = re.compile(r'^(chore\(release\)|chore: release|docs|test|tests|ci|style)'
+                          r'(\([^)]*\))?:', re.IGNORECASE)
+BREAKING = re.compile(r'(^\w+(\([^)]*\))?!:|^BREAKING[ -]CHANGE)', re.IGNORECASE | re.MULTILINE)
+FEATURE = re.compile(r'^feat(\([^)]*\))?:', re.IGNORECASE | re.MULTILINE)
+
+
+def bump_version(version, part):
+    """Return ``version`` raised by ``part`` (``major``, ``minor`` or ``patch``)."""
+    numbers = [int(piece) for piece in re.findall(r'\d+', version)[:3]]
+    numbers += [0] * (3 - len(numbers))
+    index = {'major': 0, 'minor': 1, 'patch': 2}[part]
+    numbers[index] += 1
+    for below in range(index + 1, 3):
+        numbers[below] = 0
+    return '.'.join(str(number) for number in numbers)
+
+
+def classify(commits):
+    """Return the smallest version part a list of commit subjects justifies."""
+    shipping = [subject for subject in commits if not NOT_SHIPPING.match(subject.strip())]
+    if any(BREAKING.search(subject) for subject in shipping):
+        return 'major'
+    if any(FEATURE.search(subject) for subject in shipping):
+        return 'minor'
+    return 'patch'
+
+
+def _git(arguments, tree):
+    """Return the stdout of a git command, or "" when git refuses."""
+    result = subprocess.run(['git', '-C', tree] + arguments,
+                            capture_output=True, text=True, check=False)
+    return result.stdout if result.returncode == 0 else ''
+
+
+def shipping_commits(tree=REPO_DIR, ref=None):
+    """Return the commit messages since ``ref`` that touch either add-on folder."""
+    revision = '%s..HEAD' % ref if ref else 'HEAD'
+    log = _git(['log', '--format=%B%x00', revision, '--', ADDON_DIR, REPOSITORY_DIR], tree)
+    return [message.strip() for message in log.split('\0') if message.strip()]
+
+
+def last_tag(tree=REPO_DIR):
+    """Return the most recent ``v*`` tag, or "" when the clone has none."""
+    return _git(['describe', '--tags', '--abbrev=0', '--match', 'v*'], tree).strip()
+
+
+def next_version(tree=REPO_DIR, ref=None, bump=None):
+    """Return the version a release drafted now would carry, or None when nothing shipped.
+
+    The tag names the release, so this proposes the number that draft would carry: the
+    commits since the last tag decide between patch, minor and major, and a human can still
+    edit the tag before publishing.
+    """
+    if ref is None:
+        ref = last_tag(tree)
+    commits = shipping_commits(tree, ref)
+    if not any(not NOT_SHIPPING.match(message.splitlines()[0]) for message in commits):
+        return None
+    base = ref.lstrip('v') if re.fullmatch(r'v?\d+(\.\d+)*', ref or '') else \
+        version_of(os.path.join(ADDON_DIR, 'addon.xml'), tree)
+    return bump_version(base, bump or classify([message.splitlines()[0] for message in commits]))
+
+
 def _archive_entries(source_dir, tree=REPO_DIR):
     """Yield ``(name, data)`` for every entry in ``source_dir``, junk skipped, in zip order.
 
@@ -170,14 +261,20 @@ def build_archive(directory, tree=REPO_DIR):
     return buffer.getvalue()
 
 
-def archive_name(directory, tree=REPO_DIR):
-    """Return ``<add-on>-<version>.zip`` for an add-on folder."""
+def archive_name(directory, tree=REPO_DIR, version=None):
+    """Return ``<add-on>-<version>.zip`` for an add-on folder.
+
+    ``version`` overrides the add-on's own version, which is how a release under way names
+    files before the manifest that declares the new version has been written.
+    """
+    if version and directory == ADDON_DIR:
+        return '%s-%s.zip' % (directory, version)
     return '%s-%s.zip' % (directory, version_of(os.path.join(directory, 'addon.xml'), tree))
 
 
-def _rewrite_versions(text, tree=REPO_DIR):
+def _rewrite_versions(text, tree=REPO_DIR, version=None):
     """Point every archive name in ``text`` at the version the manifests declare."""
-    current = {family: archive_name(family, tree) for family in ARCHIVE_FAMILIES}
+    current = {family: archive_name(family, tree, version) for family in ARCHIVE_FAMILIES}
 
     def replace(match):
         return current[match.group('family')]
@@ -194,19 +291,26 @@ def _text(path, tree=REPO_DIR):
     return _read(path, tree).decode('utf-8')
 
 
-def planned_changes(tree=REPO_DIR):
+def planned_changes(tree=REPO_DIR, version=None, news=None):
     """Return ``{relative path: bytes}`` for every text artifact that is out of date.
 
     Order matters twice over: the plugin manifest is corrected first (its ``<path>`` names
     the archive), and ``addons.xml`` is built from that correction rather than from the file
     on disk, so a single ``sync`` produces a consistent set instead of a second one that
     fixes the first.
+
+    ``version`` makes the release tag authoritative: the manifest is rewritten to it before
+    anything is derived, so a release is published, not hand-edited. ``news`` replaces the
+    one-line ``<news>`` the add-on manager shows.
     """
     changes = {}
 
     plugin_manifest = os.path.join(ADDON_DIR, 'addon.xml')
     manifest = _text(plugin_manifest, tree)
-    corrected = rewrite_manifest_path(manifest, version_of(plugin_manifest, tree))
+    if version:
+        manifest = set_manifest_version(manifest, version)
+    manifest = set_manifest_news(manifest, news)
+    corrected = rewrite_manifest_path(manifest, version or version_of(plugin_manifest, tree))
     if corrected != manifest:
         changes[plugin_manifest] = corrected.encode('utf-8')
 
@@ -219,7 +323,7 @@ def planned_changes(tree=REPO_DIR):
 
     for path in (INDEX_HTML, README):
         current = _text(path, tree)
-        rewritten = _rewrite_versions(current, tree)
+        rewritten = _rewrite_versions(current, tree, version)
         if rewritten != current:
             changes[path] = rewritten.encode('utf-8')
 
@@ -263,9 +367,9 @@ def _write(target, content, shown):
     print('updated  %s' % shown)
 
 
-def sync(tree=REPO_DIR):
+def sync(tree=REPO_DIR, version=None, news=None):
     """Rewrite every artifact that drifted, and remove superseded archives."""
-    changes = planned_changes(tree)
+    changes = planned_changes(tree, version, news)
     for path, content in sorted(changes.items()):
         _write(os.path.join(tree, path), content, path)
     # Only now: a release zip carries the manifest that was just written.
@@ -318,18 +422,33 @@ def main(argv=None):
     version.add_argument('--family', default=ADDON_DIR,
                          choices=[ADDON_DIR, REPOSITORY_DIR],
                          help='which manifest to read (default: the add-on)')
-    commands.add_parser('sync', help='rewrite stale artifacts and drop superseded zips')
+    sync_cmd = commands.add_parser('sync', help='rewrite stale artifacts and drop superseded zips')
+    sync_cmd.add_argument('--version', help="set the add-on version before deriving (a release tag)")
+    sync_cmd.add_argument('--news', help='one line for <news>, what the add-on manager shows')
+    next_cmd = commands.add_parser('next', help='print the version a draft release would carry')
+    next_cmd.add_argument('--since', help='base the bump on this tag (default: the latest v* tag)')
+    next_cmd.add_argument('--bump', choices=['major', 'minor', 'patch'],
+                          help='force the part instead of reading it from the commits')
     build = commands.add_parser('build', help='rebuild the two release zips only')
     build.add_argument('out_dir', help='directory to write the zips into')
     arguments = parser.parse_args(argv)
 
     if arguments.command == 'check':
         return check(arguments.tree)
+    if arguments.command == 'next':
+        proposed = next_version(arguments.tree, arguments.since, arguments.bump)
+        if proposed is None:
+            print('nothing to release since %s'
+                  % (arguments.since or last_tag(arguments.tree) or 'the beginning'),
+                  file=sys.stderr)
+            return 3
+        print(proposed)
+        return 0
     if arguments.command == 'version':
         print(version_of(os.path.join(arguments.family, 'addon.xml'), arguments.tree))
         return 0
     if arguments.command == 'sync':
-        sync(arguments.tree)
+        sync(arguments.tree, arguments.version, arguments.news)
         return 0
     build_all(arguments.out_dir, arguments.tree)
     return 0

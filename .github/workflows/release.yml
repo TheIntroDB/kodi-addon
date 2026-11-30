@@ -1,12 +1,15 @@
-# Ships a published release: rebuilds the zips, the repository manifests, the download page
-# and the README from the published commit, commits them to main, and verifies that the
-# Pages site actually serves the archive the manifest names.
+# Ships a published release — one action, everything else generated.
 #
-# Kodi resolves an update by fetching addons.xml from main, comparing it with what the
-# installed add-on declares, and downloading `docs/plugin.video.tidb-<version>.zip` from the
-# Pages site. All four of those have gone stale by hand: the root manifest after a manifest
-# change, the page and README after a release deleted the previous zip. So they are built,
-# not remembered.
+# The release tag is the source of truth. Publishing it runs this workflow, which writes the
+# tag's version into plugin.video.tidb/addon.xml and then derives every artefact Kodi reads
+# from it: <path>, addons.xml and its md5, the two zips in docs/, the download page and the
+# README. Nothing needs bumping by hand.
+#
+# Kodi fetches addons.xml from main, compares it with the version the installed add-on
+# declares, then downloads <datadir> + the <path> of that manifest from the Pages site. Each
+# of those has gone stale by hand at least once; the last step here is the check that the
+# site really serves the archive the manifest names (which is what users reported as "the
+# install crashes").
 
 name: Release
 on:
@@ -15,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to (re)build, e.g. v2.2.2
+        description: Release tag to (re)build, e.g. v2.3.0
         required: true
 permissions:
   contents: write
@@ -25,7 +28,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publish:
-    name: Build and publish the release artifacts
+    name: Generate and publish the release artifacts
     runs-on: ubuntu-latest
     env:
       TAG: ${{ inputs.tag || github.event.release.tag_name }}
@@ -38,18 +41,42 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: '3.11'
-    - name: Check the release matches the manifest
-      # A release tagged v2.2.3 while main still declares 2.2.2 would publish a zip that
-      # every client then ignores: Kodi compares against the manifest, not the tag.
+    - name: Read the version from the tag
+      id: version
       run: |
-        declared="$(python3 tools/release.py version)"
-        if [ "${TAG#v}" != "$declared" ]; then
-          echo "::error::release ${TAG} does not match plugin.video.tidb/addon.xml (${declared})"
+        version="${TAG#v}"
+        if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          echo "::error::release tag '${TAG}' is not v<major>.<minor>.<patch>"
           exit 1
         fi
-        echo "Publishing ${TAG} for declared version ${declared}."
-    - name: Rebuild zips, manifests, page and README
-      run: python3 tools/release.py sync
+        # Kodi compares versions numerically; a tag that sorts backwards strands every client.
+        # Equal is allowed: re-running a publish (after a Pages hiccup) must be idempotent.
+        current="$(python3 tools/release.py version)"
+        if [ "$(printf '%s\n%s\n' "${current}" "${version}" | sort -V | tail -1)" != "${version}" ]; then
+          echo "::error::tag ${TAG} is older than the published ${current} — Kodi would never update"
+          exit 1
+        fi
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "Publishing ${TAG} (manifest currently ${current})."
+    - name: Take the <news> line from the release notes
+      id: news
+      env:
+        BODY: ${{ github.event.release.body }}
+        TITLE: ${{ github.event.release.name }}
+      run: |
+        # First line of the release body that is not a heading or a bullet, else the title.
+        line="$(printf '%s\n' "${BODY}" | sed -e 's/^[[:space:]]*[-*][[:space:]]*//' -e 's/[[:space:]]*$//' \
+          | awk 'NF && $0 !~ /^#/ { print; exit }')"
+        if [ -z "${line}" ]; then line="$(printf '%s' "${TITLE}" | sed 's/^v[0-9.]*[[:space:]-]*//')"; fi
+        if [ -z "${line}" ]; then line="v${{ steps.version.outputs.version }}"; 
+        else line="v${{ steps.version.outputs.version }} - ${line}"; fi
+        echo "news=${line}" >> "$GITHUB_OUTPUT"
+        echo "news: ${line}"
+    - name: Write the version and regenerate every artifact
+      run: |
+        python3 tools/release.py sync \
+          --version "${{ steps.version.outputs.version }}" \
+          --news "${{ steps.news.outputs.news }}"
     - name: Confirm nothing is left out of date
       run: python3 tools/release.py check
     - name: Run the add-on test suite
@@ -61,7 +88,7 @@ jobs:
       run: |
         git config user.name 'github-actions[bot]'
         git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-        git add docs addons.xml addons.xml.md5 README.md
+        git add docs addons.xml addons.xml.md5 README.md plugin.video.tidb/addon.xml
         if git diff --cached --quiet; then
           echo "Artifacts were already current for ${TAG}."
           echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -71,8 +98,7 @@ jobs:
         git push origin HEAD:main
         echo "changed=true" >> "$GITHUB_OUTPUT"
     - name: Wait for the Pages site to serve the new zips
-      # The one failure this job exists to catch: a published release whose download 404s,
-      # which is what users report as "the install crashes". Pages needs a minute or two.
+      # The failure this job exists to catch: a published release whose download 404s.
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
@@ -80,15 +106,15 @@ jobs:
         base="https://theintrodb.github.io/kodi-addon"
         addon="$(python3 tools/release.py version)"
         repository="$(python3 tools/release.py version --family repository.tidb.repo)"
-        urls="$base/plugin.video.tidb-${addon}.zip $base/repository.tidb.repo-${repository}.zip $base/"
+        urls="${base}/plugin.video.tidb-${addon}.zip ${base}/repository.tidb.repo-${repository}.zip ${base}/"
         for attempt in $(seq 1 10); do
           missing=''
-          for url in $urls; do
-            code="$(curl -sS -o /dev/null -w '%{http_code}' -L "$url" || echo 000)"
+          for url in ${urls}; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -L "${url}" || echo 000)"
             echo "attempt ${attempt}: ${code} ${url}"
-            [ "$code" = "200" ] || missing="${missing} ${url}"
+            [ "${code}" = "200" ] || missing="${missing} ${url}"
           done
-          if [ -z "$missing" ]; then
+          if [ -z "${missing}" ]; then
             echo "::notice::Pages is serving every published archive for ${TAG}."
             exit 0
           fi
@@ -114,7 +140,7 @@ jobs:
           echo "Artifacts committed to main: ${{ steps.commit.outputs.changed }}"
           echo
           for archive in docs/*.zip; do
-            echo "- \`${archive}\` ($(stat -c %s "$archive") bytes, md5 $(md5sum "$archive" | cut -d' ' -f1))"
+            echo "- \`${archive}\` ($(stat -c %s "${archive}") bytes, md5 $(md5sum "${archive}" | cut -d' ' -f1))"
           done
           echo "- \`addons.xml\` md5 $(cut -d' ' -f1 addons.xml.md5)"
         } >> "$GITHUB_STEP_SUMMARY"

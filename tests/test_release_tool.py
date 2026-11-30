@@ -88,6 +88,60 @@ class ArchiveTest(unittest.TestCase):
                 '%s zip is not reproducible, so sync cannot tell a rebuild from a change' % family)
 
 
+class VersionBumpTest(unittest.TestCase):
+    """The draft release proposes a version; a human only has to approve it."""
+
+    def test_bump_parts(self):
+        self.assertEqual('2.2.3', release.bump_version('2.2.2', 'patch'))
+        self.assertEqual('2.3.0', release.bump_version('2.2.2', 'minor'))
+        self.assertEqual('3.0.0', release.bump_version('2.2.2', 'major'))
+        self.assertEqual('1.10.0', release.bump_version('1.9.9', 'minor'))
+        self.assertEqual('2.0.0', release.bump_version('1.9.9', 'major'))
+
+    def test_conventional_commits_choose_the_part(self):
+        self.assertEqual('patch', release.classify(['fix: a typo']))
+        self.assertEqual('minor', release.classify(['feat: a style']))
+        self.assertEqual('major', release.classify(['feat!: drop Kodi 20']))
+        self.assertEqual(
+            'patch', release.classify(['chore: tidy', 'docs: readme', 'ci: matrix',
+                                       'test: cover it']))
+
+    def test_the_release_commit_itself_is_not_a_reason_to_release(self):
+        self.assertEqual('patch', release.classify(['chore(release): v2.2.2']))
+
+    def test_breaking_change_in_the_body_counts(self):
+        self.assertEqual('major', release.classify(['refactor: split\n\nBREAKING CHANGE: plugin id']))
+
+
+class ManifestVersionTest(unittest.TestCase):
+    """`sync --version` makes the release tag the source of truth."""
+
+    MANIFEST = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                '<addon id="plugin.video.tidb"\n'
+                '       name="TheIntroDB Kodi Addon"\n'
+                '       version="2.2.2"\n'
+                '       provider-name="TheIntroDB">\n'
+                '    <requires>\n'
+                '        <import addon="xbmc.python" version="3.0.1"/>\n'
+                '    </requires>\n'
+                '        <path>plugin.video.tidb-2.2.2.zip</path>\n'
+                '        <news lang="en_GB">v2.2.2 - Add more translations</news>\n'
+                '</addon>\n')
+
+    def test_the_addon_version_moves(self):
+        updated = release.set_manifest_version(self.MANIFEST, '2.3.0')
+        self.assertIn('version="2.3.0"', updated)
+        self.assertNotIn('version="2.2.2"', updated)
+
+    def test_the_python_abi_floor_does_not(self):
+        updated = release.set_manifest_version(self.MANIFEST, '2.3.0')
+        self.assertIn('<import addon="xbmc.python" version="3.0.1"/>', updated)
+
+    def test_news_is_one_line(self):
+        updated = release.set_manifest_news(self.MANIFEST, 'v2.3.0 -\n  Faster\nlookups')
+        self.assertIn('<news lang="en_GB">v2.3.0 - Faster lookups</news>', updated)
+
+
 class ManifestPathTest(unittest.TestCase):
     """``<path>`` is the only thing that tells Kodi which zip to download."""
 

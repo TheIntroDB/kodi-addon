@@ -1,41 +1,48 @@
 ### Releasing a new version of the add-on
 
-The version in `plugin.video.tidb/addon.xml` is the single source of truth. Everything else in the
-chain — the zip name, the `<path>` Kodi downloads, the root manifest, the download page, the README —
-is generated from it by `tools/release.py`, so the only value a human types is the version itself.
+One action: publish the draft release. Nothing is bumped by hand — no version in any file.
 
-1. Bump `version` in `plugin.video.tidb/addon.xml` and set `<news lang="en_GB">` to one line about
-   the release. Bump `repository.tidb.repo/addon.xml` too if the repository add-on itself changed.
-2. Merge to `main`. The **Release draft** workflow opens a draft release `v<version>` with GitHub's
-   generated notes. (It skips silently when a release for that version already exists.)
-3. Review the notes and **publish** the draft. The **Release** workflow then:
-   - rebuilds `docs/plugin.video.tidb-<version>.zip` and the repository zip, with `__MACOSX/`,
-     `.DS_Store` and `__pycache__` skipped;
-   - rewrites `<path>` in the manifest, both download links in `README.md` and both on
-     `docs/index.html`, and deletes the previous release zip;
+1. Merge whatever is going in. The **Release draft** workflow then opens a draft release whose tag is
+   the next version, worked out from the commits since the last tag: `feat:` → minor, a `!` or
+   `BREAKING CHANGE` → major, anything else that touches the add-on → patch. If a draft already
+   exists, or nothing since the last tag touched `plugin.video.tidb/`, it does nothing.
+2. Review it. The tag is what names the release, so edit it here if the proposal is not what you
+   want (e.g. promoting a patch to a minor for a big translation drop). Edit the notes; the first
+   line of the body that is not a heading becomes the `<news>` line the add-on manager shows.
+3. **Publish.** The **Release** workflow:
+
+   - writes the tag's version into `plugin.video.tidb/addon.xml`;
+   - sets `<path>`, `<news>` and both download links (`docs/index.html`, `README.md`) to it;
+   - rebuilds `docs/plugin.video.tidb-<version>.zip` (junk-free) and deletes the superseded zip;
    - rebuilds `addons.xml` and `addons.xml.md5` from the two manifests;
-   - commits all of that to `main` as `chore(release): v<version>`, and attaches both archives to
-     the release;
-   - waits for `https://theintrodb.github.io/kodi-addon/` to serve both zips with a 200 before it
-     reports success.
+   - runs the test suite, commits all of that to `main` as `chore(release): v<version>`, and attaches
+     both archives to the release;
+   - polls `https://theintrodb.github.io/kodi-addon/` until both zips answer 200 (up to 5 minutes) and
+     fails if they do not.
+
+   A tag older than the published version is refused: Kodi compares versions numerically, so a
+   backwards tag strands every client. Re-running it for the same tag is safe (everything is
+   idempotent) — that is the repair path after a Pages hiccup.
 
 Kodi detects the update by fetching `addons.xml` from `main`, comparing the version there with the
 one the installed add-on declares, then downloading `<datadir>` + the `<path>` of that manifest from
-the Pages site — which is why `<path>`, the root manifest and the zip in `docs/` all have to be
-regenerated together. `UPDATING.md` used to list that as six manual steps; each of them has been
-missed at least once, and a missed `<path>` or a deleted zip is a 404 for every installed user.
+the Pages site. That is why `<path>`, the root manifest and the zip in `docs/` are generated
+together: a `<path>` left at the previous version, or a deleted zip that the page still offers, is a
+404 for every installed user, and the add-on manager shows nothing at all.
 
 ### Doing it by hand
 
 Same result, no release (useful before a merge, or to repair `main`):
 
 ```bash
-python3 tools/release.py check        # list what is stale; exit 1 if anything is
-python3 tools/release.py sync         # rewrite it, and drop the superseded zip
-python3 tools/release.py build dist/  # just the two zips, into dist/
+python3 tools/release.py check                       # list what is stale; exit 1 if anything is
+python3 tools/release.py sync                        # rewrite it, and drop the superseded zip
+python3 tools/release.py sync --version 2.4.0        # ...including the manifest version (a tag)
+python3 tools/release.py next                        # the version a draft would propose
+python3 tools/release.py build dist/                 # just the two zips, into dist/
 ```
 
-`check` runs in the test suite (`tests/test_release_tool.py`), so a version bump that arrives
-without the generated files fails CI with that exact command in the message. It deliberately does
-not compare the zips in `docs/`: between releases the published archive is expected to lag the tree
-until the next release rebuilds it.
+`check` runs in the test suite (`tests/test_release_tool.py`), so a manifest edited without the
+accompanying artifacts fails CI with that exact command in the message. It deliberately does not
+compare the zips in `docs/`: between releases the published archive lags the tree until the next
+release rebuilds it.
