@@ -12,6 +12,8 @@ import contextlib
 import importlib.util
 import io
 import os
+import shutil
+import tempfile
 import unittest
 import zipfile
 
@@ -42,10 +44,52 @@ class ArtifactSyncTest(unittest.TestCase):
             self.assertIn('<addon id="%s"' % family, document)
             self.assertIn('version="%s"' % version, document)
 
-    def test_checksum_matches_the_manifest_it_describes(self):
-        manifest = release.build_addons_xml(REPO_DIR)
+    def test_checksum_is_the_md5_of_the_bytes_it_is_handed(self):
+        # A fixed fixture with a digest worked out independently of the function under test
+        # (`printf ... | md5sum`), including the trailing newline Kodi's file carries.
+        manifest = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                    b'<addons>\n</addons>')
+        self.assertEqual(b'46e63fb9d03e9b5ba6e538808a8a5d31\n', release.addons_md5(manifest))
+
+    def test_the_shipped_checksum_describes_the_shipped_manifest(self):
         self.assertEqual(
-            release.addons_md5(manifest), release.addons_md5(release.build_addons_xml(REPO_DIR)))
+            release.addons_md5(release._read('addons.xml', REPO_DIR)),
+            release._read('addons.xml.md5', REPO_DIR))
+
+
+class MissingArtifactTest(unittest.TestCase):
+    """A deleted generated file must be restorable, not a traceback."""
+
+    def setUp(self):
+        self.tree = tempfile.mkdtemp(prefix='tidb-release-')
+        for relative in ('plugin.video.tidb/addon.xml', 'repository.tidb.repo/addon.xml',
+                         'docs/index.html', 'README.md'):
+            target = os.path.join(self.tree, relative)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, 'wb') as handle:
+                handle.write(release._read(relative, REPO_DIR))
+
+    def tearDown(self):
+        shutil.rmtree(self.tree, ignore_errors=True)
+
+    def test_a_missing_root_manifest_is_planned(self):
+        changes = release.planned_changes(self.tree)
+        self.assertIn('addons.xml', changes)
+        self.assertIn('addons.xml.md5', changes)
+
+    def test_a_missing_checksum_is_planned(self):
+        with open(os.path.join(self.tree, 'addons.xml'), 'wb') as handle:
+            handle.write(release.build_addons_xml(self.tree))
+        changes = release.planned_changes(self.tree)
+        self.assertNotIn('addons.xml', changes)
+        self.assertIn('addons.xml.md5', changes)
+
+    def test_sync_restores_them(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.sync(self.tree)
+        self.assertTrue(os.path.isfile(os.path.join(self.tree, 'addons.xml')))
+        self.assertTrue(os.path.isfile(os.path.join(self.tree, 'addons.xml.md5')))
+        self.assertEqual([], list(release.planned_changes(self.tree)))
 
 
 class ArchiveTest(unittest.TestCase):
@@ -79,6 +123,22 @@ class ArchiveTest(unittest.TestCase):
             manifest = archive.read('%s/addon.xml' % family).decode('utf-8')
             self.assertIn('version="%s"' % release.version_of(
                 os.path.join(family, 'addon.xml'), REPO_DIR), manifest)
+
+    def test_a_zip_can_be_built_for_the_release_version(self):
+        # The archive is built from the tagged commit, whose manifest still declares the
+        # previous version; the zip has to carry the version the release announces.
+        current = release.version_of(os.path.join('plugin.video.tidb', 'addon.xml'), REPO_DIR)
+        target = release.bump_version(current, 'minor')
+        archive = zipfile.ZipFile(io.BytesIO(release.build_archive('plugin.video.tidb',
+                                                                  REPO_DIR, target)))
+        manifest = archive.read('plugin.video.tidb/addon.xml').decode('utf-8')
+        self.assertIn('version="%s"' % target, manifest)
+        self.assertIn('<path>plugin.video.tidb-%s.zip</path>' % target, manifest)
+        self.assertIn('<import addon="xbmc.python" version="3.0.1"/>', manifest)
+        # Everything else comes from the tree unchanged.
+        self.assertEqual(
+            release._read('plugin.video.tidb/resources/settings.xml', REPO_DIR),
+            archive.read('plugin.video.tidb/resources/settings.xml'))
 
     def test_a_rebuild_is_byte_identical(self):
         for family in release.ARCHIVE_FAMILIES:
@@ -146,8 +206,9 @@ class ManifestPathTest(unittest.TestCase):
     """``<path>`` is the only thing that tells Kodi which zip to download."""
 
     def test_path_names_the_declared_archive(self):
-        manifest = open(os.path.join(REPO_DIR, 'plugin.video.tidb', 'addon.xml'),
-                        encoding='utf-8').read()
+        with open(os.path.join(REPO_DIR, 'plugin.video.tidb', 'addon.xml'),
+                  encoding='utf-8') as handle:
+            manifest = handle.read()
         version = release.version_of(os.path.join('plugin.video.tidb', 'addon.xml'), REPO_DIR)
         self.assertIn(
             '<path>plugin.video.tidb-%s.zip</path>' % version, manifest,

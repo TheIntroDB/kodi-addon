@@ -1,15 +1,21 @@
 # Ships a published release — one action, everything else generated.
 #
 # The release tag is the source of truth. Publishing it runs this workflow, which writes the
-# tag's version into plugin.video.tidb/addon.xml and then derives every artefact Kodi reads
-# from it: <path>, addons.xml and its md5, the two zips in docs/, the download page and the
-# README. Nothing needs bumping by hand.
+# tag's version into plugin.video.tidb/addon.xml and derives every artefact Kodi reads from
+# it: <path>, addons.xml and its md5, the two zips in docs/, the download page and the README.
+# Nothing needs bumping by hand.
+#
+# Two trees are in play, on purpose:
+#   * the archives are built from the *tagged* commit, so a release never ships code the tag
+#     does not identify, even if main has moved on since the draft was opened;
+#   * the manifests, page and README are regenerated on top of current main, so a commit that
+#     landed after the tag is not reverted by publishing.
 #
 # Kodi fetches addons.xml from main, compares it with the version the installed add-on
 # declares, then downloads <datadir> + the <path> of that manifest from the Pages site. Each
-# of those has gone stale by hand at least once; the last step here is the check that the
-# site really serves the archive the manifest names (which is what users reported as "the
-# install crashes").
+# of those has gone stale by hand at least once; the last real step is the check that the
+# site serves the archive the manifest names (which is what users reported as "the install
+# crashes").
 
 name: Release
 on:
@@ -22,6 +28,9 @@ on:
         required: true
 permissions:
   contents: write
+  # Asking for a Pages build after pushing the artifacts; a GITHUB_TOKEN push does not
+  # start one by itself.
+  pages: write
 concurrency:
   # Never let two publishes interleave their commits to main.
   group: release-publish
@@ -36,6 +45,7 @@ jobs:
     - uses: actions/checkout@v4
       with:
         ref: main
+        # Tags are checked out for the archive build; history for the version comparison.
         fetch-depth: 0
     - name: Set up Python 3.11
       uses: actions/setup-python@v5
@@ -68,15 +78,24 @@ jobs:
         line="$(printf '%s\n' "${BODY}" | sed -e 's/^[[:space:]]*[-*][[:space:]]*//' -e 's/[[:space:]]*$//' \
           | awk 'NF && $0 !~ /^#/ { print; exit }')"
         if [ -z "${line}" ]; then line="$(printf '%s' "${TITLE}" | sed 's/^v[0-9.]*[[:space:]-]*//')"; fi
-        if [ -z "${line}" ]; then line="v${{ steps.version.outputs.version }}"; 
+        if [ -z "${line}" ]; then line="v${{ steps.version.outputs.version }}";
         else line="v${{ steps.version.outputs.version }} - ${line}"; fi
         echo "news=${line}" >> "$GITHUB_OUTPUT"
         echo "news: ${line}"
-    - name: Write the version and regenerate every artifact
+    - name: Build the archives from the tagged commit
+      # The tag, not main: this is the code the release claims to be. --version stamps the
+      # new number into the manifest inside the zip, which still declares the previous one.
+      run: |
+        git worktree add --detach "${RUNNER_TEMP}/tagged" "${TAG}"
+        python3 tools/release.py --tree "${RUNNER_TEMP}/tagged" build "${RUNNER_TEMP}/dist" \
+          --version "${{ steps.version.outputs.version }}"
+        ls -l "${RUNNER_TEMP}/dist"
+    - name: Write the version and regenerate the manifests, page and README on main
       run: |
         python3 tools/release.py sync \
           --version "${{ steps.version.outputs.version }}" \
-          --news "${{ steps.news.outputs.news }}"
+          --news "${{ steps.news.outputs.news }}" \
+          --archives-from "${RUNNER_TEMP}/dist"
     - name: Confirm nothing is left out of date
       run: python3 tools/release.py check
     - name: Run the add-on test suite
@@ -97,6 +116,26 @@ jobs:
         git commit -m "chore(release): ${TAG}"
         git push origin HEAD:main
         echo "changed=true" >> "$GITHUB_OUTPUT"
+    - name: Ask GitHub Pages to rebuild
+      # A push made with GITHUB_TOKEN does not start a Pages build on its own, so the new
+      # docs/ would stay a 404 on the live site.
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh api --method POST "repos/${GITHUB_REPOSITORY}/pages/builds" >/dev/null \
+          || echo "::warning::could not request a Pages build — the poll below is the judge."
+    - name: Attach the archives to the release
+      # Before the Pages wait: the archives are built already, and a release with no zip is
+      # worse than a release whose site is a minute behind.
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        addon="$(python3 tools/release.py version)"
+        repository="$(python3 tools/release.py version --family repository.tidb.repo)"
+        gh release upload "${TAG}" \
+          "docs/plugin.video.tidb-${addon}.zip" \
+          "docs/repository.tidb.repo-${repository}.zip" \
+          --clobber
     - name: Wait for the Pages site to serve the new zips
       # The failure this job exists to catch: a published release whose download 404s.
       env:
@@ -107,7 +146,7 @@ jobs:
         addon="$(python3 tools/release.py version)"
         repository="$(python3 tools/release.py version --family repository.tidb.repo)"
         urls="${base}/plugin.video.tidb-${addon}.zip ${base}/repository.tidb.repo-${repository}.zip ${base}/"
-        for attempt in $(seq 1 10); do
+        for attempt in $(seq 1 12); do
           missing=''
           for url in ${urls}; do
             code="$(curl -sS -o /dev/null -w '%{http_code}' -L "${url}" || echo 000)"
@@ -122,16 +161,6 @@ jobs:
         done
         echo "::error::Pages is not serving:${missing} — check the Pages build for main."
         exit 1
-    - name: Attach the archives to the release
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        addon="$(python3 tools/release.py version)"
-        repository="$(python3 tools/release.py version --family repository.tidb.repo)"
-        gh release upload "${TAG}" \
-          "docs/plugin.video.tidb-${addon}.zip" \
-          "docs/repository.tidb.repo-${repository}.zip" \
-          --clobber
     - name: Summarise
       run: |
         {

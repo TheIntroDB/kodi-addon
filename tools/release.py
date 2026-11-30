@@ -214,7 +214,7 @@ def next_version(tree=REPO_DIR, ref=None, bump=None):
     return bump_version(base, bump or classify([message.splitlines()[0] for message in commits]))
 
 
-def _archive_entries(source_dir, tree=REPO_DIR):
+def _archive_entries(source_dir, tree=REPO_DIR, version=None):
     """Yield ``(name, data)`` for every entry in ``source_dir``, junk skipped, in zip order.
 
     Directory entries are written too: Kodi does not need them, but the hand-built zips
@@ -235,11 +235,18 @@ def _archive_entries(source_dir, tree=REPO_DIR):
             path = os.path.join(current, name)
             relative = os.path.relpath(path, base).replace(os.sep, '/')
             with open(path, 'rb') as handle:
-                entries.append(('%s/%s' % (root_name, relative), handle.read()))
+                data = handle.read()
+            # The zip is built from a published tag, whose manifest still declares the
+            # previous version: rewrite it in here, so the manifest inside the archive is
+            # the one the release announces (and the one <path> points at).
+            if version and source_dir == ADDON_DIR and relative == 'addon.xml':
+                data = rewrite_manifest_path(
+                    set_manifest_version(data.decode('utf-8'), version), version).encode('utf-8')
+            entries.append(('%s/%s' % (root_name, relative), data))
     return entries
 
 
-def build_archive(directory, tree=REPO_DIR):
+def build_archive(directory, tree=REPO_DIR, version=None):
     """Return the release zip for one add-on folder as bytes.
 
     The add-on folder itself is the top-level entry, which is what Kodi requires: it takes
@@ -248,7 +255,7 @@ def build_archive(directory, tree=REPO_DIR):
     """
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for name, data in _archive_entries(directory, tree):
+        for name, data in _archive_entries(directory, tree, version):
             info = zipfile.ZipInfo(name, date_time=ZIP_TIMESTAMP)
             if data is None:
                 info.compress_type = zipfile.ZIP_STORED
@@ -287,6 +294,17 @@ def _read(path, tree=REPO_DIR):
         return handle.read()
 
 
+def _read_or_none(path, tree=REPO_DIR):
+    """Return the file's bytes, or None when it does not exist.
+
+    A generated file that was deleted is drift, not a reason to raise: ``sync`` has to be
+    able to put ``addons.xml`` back, which is the state a botched merge leaves behind.
+    """
+    if not os.path.isfile(os.path.join(tree, path)):
+        return None
+    return _read(path, tree)
+
+
 def _text(path, tree=REPO_DIR):
     return _read(path, tree).decode('utf-8')
 
@@ -315,10 +333,10 @@ def planned_changes(tree=REPO_DIR, version=None, news=None):
         changes[plugin_manifest] = corrected.encode('utf-8')
 
     addons_xml = build_addons_xml(tree, corrected)
-    if _read(ADDONS_XML, tree) != addons_xml:
+    if _read_or_none(ADDONS_XML, tree) != addons_xml:
         changes[ADDONS_XML] = addons_xml
     manifest_md5 = addons_md5(addons_xml)
-    if _read(ADDONS_MD5, tree) != manifest_md5:
+    if _read_or_none(ADDONS_MD5, tree) != manifest_md5:
         changes[ADDONS_MD5] = manifest_md5
 
     for path in (INDEX_HTML, README):
@@ -330,18 +348,27 @@ def planned_changes(tree=REPO_DIR, version=None, news=None):
     return changes
 
 
-def planned_archives(tree=REPO_DIR):
+def planned_archives(tree=REPO_DIR, archives_from=None):
     """Return ``{docs path: bytes}`` for the release zips that are out of date.
 
     Read from the tree as it lies, so this runs *after* ``planned_changes`` has been written:
     the manifest inside the zip has to be the corrected one.
+
+    ``archives_from`` takes a zip that was already built elsewhere -- the release workflow
+    builds them from the published *tag*, while the manifests are committed on top of
+    ``main`` -- but only when its file name matches the version the tree now declares, so a
+    stale prebuilt archive can never be written under a newer name.
     """
     changes = {}
     for family in ARCHIVE_FAMILIES:
-        name = os.path.join(DOCS_DIR, archive_name(family, tree))
-        archive = build_archive(family, tree)
-        if not os.path.isfile(os.path.join(tree, name)) or _read(name, tree) != archive:
-            changes[name] = archive
+        relative = os.path.join(DOCS_DIR, archive_name(family, tree))
+        prebuilt = os.path.join(archives_from, os.path.basename(relative)) if archives_from else None
+        if prebuilt and os.path.isfile(prebuilt):
+            archive = _read(os.path.basename(relative), archives_from)
+        else:
+            archive = build_archive(family, tree)
+        if _read_or_none(relative, tree) != archive:
+            changes[relative] = archive
     return changes
 
 
@@ -367,13 +394,13 @@ def _write(target, content, shown):
     print('updated  %s' % shown)
 
 
-def sync(tree=REPO_DIR, version=None, news=None):
+def sync(tree=REPO_DIR, version=None, news=None, archives_from=None):
     """Rewrite every artifact that drifted, and remove superseded archives."""
     changes = planned_changes(tree, version, news)
     for path, content in sorted(changes.items()):
         _write(os.path.join(tree, path), content, path)
     # Only now: a release zip carries the manifest that was just written.
-    archives = planned_archives(tree)
+    archives = planned_archives(tree, archives_from)
     for path, content in sorted(archives.items()):
         _write(os.path.join(tree, path), content, path)
     removed = superseded_archives(tree)
@@ -398,15 +425,20 @@ def check(tree=REPO_DIR):
     return 1
 
 
-def build_all(out_dir, tree=REPO_DIR):
-    """Write both release zips into ``out_dir`` and return their paths."""
+def build_all(out_dir, tree=REPO_DIR, version=None):
+    """Write both release zips into ``out_dir`` and return their paths.
+
+    ``version`` names the add-on archive for a version the tree does not declare yet and
+    stamps that version into the manifest inside it, so a zip built from a published tag is
+    the release's archive rather than the previous release's.
+    """
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)
     written = []
     for family in ARCHIVE_FAMILIES:
-        path = os.path.join(out_dir, archive_name(family, tree))
+        path = os.path.join(out_dir, archive_name(family, tree, version))
         with open(path, 'wb') as handle:
-            handle.write(build_archive(family, tree))
+            handle.write(build_archive(family, tree, version))
         print('built    %s' % path)
         written.append(path)
     return written
@@ -425,12 +457,15 @@ def main(argv=None):
     sync_cmd = commands.add_parser('sync', help='rewrite stale artifacts and drop superseded zips')
     sync_cmd.add_argument('--version', help="set the add-on version before deriving (a release tag)")
     sync_cmd.add_argument('--news', help='one line for <news>, what the add-on manager shows')
+    sync_cmd.add_argument('--archives-from',
+                          help='directory of zips built elsewhere to publish instead of rebuilding')
     next_cmd = commands.add_parser('next', help='print the version a draft release would carry')
     next_cmd.add_argument('--since', help='base the bump on this tag (default: the latest v* tag)')
     next_cmd.add_argument('--bump', choices=['major', 'minor', 'patch'],
                           help='force the part instead of reading it from the commits')
     build = commands.add_parser('build', help='rebuild the two release zips only')
     build.add_argument('out_dir', help='directory to write the zips into')
+    build.add_argument('--version', help='stamp this version into the add-on manifest and name')
     arguments = parser.parse_args(argv)
 
     if arguments.command == 'check':
@@ -448,9 +483,9 @@ def main(argv=None):
         print(version_of(os.path.join(arguments.family, 'addon.xml'), arguments.tree))
         return 0
     if arguments.command == 'sync':
-        sync(arguments.tree, arguments.version, arguments.news)
+        sync(arguments.tree, arguments.version, arguments.news, arguments.archives_from)
         return 0
-    build_all(arguments.out_dir, arguments.tree)
+    build_all(arguments.out_dir, arguments.tree, arguments.version)
     return 0
 
 

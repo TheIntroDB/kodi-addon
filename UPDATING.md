@@ -9,16 +9,21 @@ One action: publish the draft release. Nothing is bumped by hand — no version 
 2. Review it. The tag is what names the release, so edit it here if the proposal is not what you
    want (e.g. promoting a patch to a minor for a big translation drop). Edit the notes; the first
    line of the body that is not a heading becomes the `<news>` line the add-on manager shows.
-3. **Publish.** The **Release** workflow:
+3. **Publish.** The **Release** workflow works from two trees, which is deliberate:
 
-   - writes the tag's version into `plugin.video.tidb/addon.xml`;
-   - sets `<path>`, `<news>` and both download links (`docs/index.html`, `README.md`) to it;
-   - rebuilds `docs/plugin.video.tidb-<version>.zip` (junk-free) and deletes the superseded zip;
-   - rebuilds `addons.xml` and `addons.xml.md5` from the two manifests;
-   - runs the test suite, commits all of that to `main` as `chore(release): v<version>`, and attaches
-     both archives to the release;
-   - polls `https://theintrodb.github.io/kodi-addon/` until both zips answer 200 (up to 5 minutes) and
-     fails if they do not.
+   - **the archives are built from the tagged commit** — `plugin.video.tidb-<version>.zip` is the
+     code the tag identifies, even if `main` has moved on since the draft was opened, and the
+     manifest inside it is stamped with the new version;
+   - **the manifests, page and README are regenerated on top of current `main`**: the tag's version
+     goes into `plugin.video.tidb/addon.xml`, plus `<path>`, `<news>`, `docs/index.html` and
+     `README.md`; `addons.xml` and `addons.xml.md5` are rebuilt from the manifests; the superseded
+     zip is deleted and the new archive takes its place in `docs/`.
+
+   Then it runs the test suite, commits all of that to `main` as `chore(release): v<version>`, asks
+   GitHub Pages for a build (a push made with `GITHUB_TOKEN` does not start one by itself), attaches
+   both archives to the release, and finally polls `https://theintrodb.github.io/kodi-addon/` until
+   both zips answer 200 (up to 6 minutes). A commit that landed on `main` after the tag is preserved:
+   only the files listed above are written.
 
    A tag older than the published version is refused: Kodi compares versions numerically, so a
    backwards tag strands every client. Re-running it for the same tag is safe (everything is
