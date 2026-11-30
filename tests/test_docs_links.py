@@ -80,6 +80,29 @@ class DownloadPageTest(unittest.TestCase):
             'docs/index.html links to files that are not in docs/: %s '
             '(a deleted release zip leaves the page at a 404)' % ', '.join(missing))
 
+    def test_the_page_stays_a_directory_listing(self):
+        """Kodi's file manager parses this page as a listing, so it has to stay bare.
+
+        It is what `https://theintrodb.github.io/kodi-addon/` answers when someone adds that
+        URL as a source in Kodi and browses it. A styled page — `<html>`, `<body>`, CSS, a
+        wrapper element — is still valid HTML for a browser and stops being a source that
+        shows the zips, so the shape is pinned here rather than left to taste.
+        """
+        with open(INDEX_HTML, encoding='utf-8') as handle:
+            text = handle.read()
+        for forbidden in ('<style', '<script', '<body', '<html', '<div', '<table', '<ul'):
+            self.assertNotIn(
+                forbidden, text.lower(),
+                'docs/index.html carries %s: Kodi reads this page as a directory listing and '
+                'stops offering the zips when it is a styled page' % forbidden)
+        links = [line.strip() for line in text.splitlines()
+                 if line.strip() and not line.strip().startswith(('<!--', '<!DOCTYPE'))]
+        self.assertEqual(len(links), len(_index_references()),
+                         'docs/index.html has content that is not a download link')
+        for line in links:
+            self.assertRegex(line, r'^<a href="[^"]+">[^<]+</a>$',
+                             'docs/index.html line is not a plain download link: %r' % line)
+
     def test_page_offers_the_version_each_manifest_declares(self):
         addon_version = _manifest_version(ADDON_XML)
         repository_version = _manifest_version(REPOSITORY_XML)
