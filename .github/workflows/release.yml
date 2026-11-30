@@ -1,0 +1,175 @@
+# Ships a published release — one action, everything else generated.
+#
+# The release tag is the source of truth. Publishing it runs this workflow, which writes the
+# tag's version into plugin.video.tidb/addon.xml and derives every artefact Kodi reads from
+# it: <path>, addons.xml and its md5, the two zips in docs/, the download page and the README.
+# Nothing needs bumping by hand.
+#
+# Two trees are in play, on purpose:
+#   * the archives are built from the *tagged* commit, so a release never ships code the tag
+#     does not identify, even if main has moved on since the draft was opened;
+#   * the manifests, page and README are regenerated on top of current main, so a commit that
+#     landed after the tag is not reverted by publishing.
+#
+# Kodi fetches addons.xml from main, compares it with the version the installed add-on
+# declares, then downloads <datadir> + the <path> of that manifest from the Pages site. Each
+# of those has gone stale by hand at least once; the last real step is the check that the
+# site serves the archive the manifest names (which is what users reported as "the install
+# crashes").
+
+name: Release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to (re)build, e.g. v2.3.0
+        required: true
+permissions:
+  contents: write
+  # Asking for a Pages build after pushing the artifacts; a GITHUB_TOKEN push does not
+  # start one by itself.
+  pages: write
+concurrency:
+  # Never let two publishes interleave their commits to main.
+  group: release-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    name: Generate and publish the release artifacts
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: main
+        # Tags are checked out for the archive build; history for the version comparison.
+        fetch-depth: 0
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Read the version from the tag
+      id: version
+      run: |
+        version="${TAG#v}"
+        if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          echo "::error::release tag '${TAG}' is not v<major>.<minor>.<patch>"
+          exit 1
+        fi
+        # Kodi compares versions numerically; a tag that sorts backwards strands every client.
+        # Equal is allowed: re-running a publish (after a Pages hiccup) must be idempotent.
+        current="$(python3 tools/release.py version)"
+        if [ "$(printf '%s\n%s\n' "${current}" "${version}" | sort -V | tail -1)" != "${version}" ]; then
+          echo "::error::tag ${TAG} is older than the published ${current} — Kodi would never update"
+          exit 1
+        fi
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "Publishing ${TAG} (manifest currently ${current})."
+    - name: Take the <news> line from the release notes
+      id: news
+      env:
+        BODY: ${{ github.event.release.body }}
+        TITLE: ${{ github.event.release.name }}
+      run: |
+        # First line of the release body that is not a heading or a bullet, else the title.
+        line="$(printf '%s\n' "${BODY}" | sed -e 's/^[[:space:]]*[-*][[:space:]]*//' -e 's/[[:space:]]*$//' \
+          | awk 'NF && $0 !~ /^#/ { print; exit }')"
+        if [ -z "${line}" ]; then line="$(printf '%s' "${TITLE}" | sed 's/^v[0-9.]*[[:space:]-]*//')"; fi
+        if [ -z "${line}" ]; then line="v${{ steps.version.outputs.version }}";
+        else line="v${{ steps.version.outputs.version }} - ${line}"; fi
+        echo "news=${line}" >> "$GITHUB_OUTPUT"
+        echo "news: ${line}"
+    - name: Build the archives from the tagged commit
+      # The tag, not main: this is the code the release claims to be. --version stamps the
+      # new number into the manifest inside the zip, which still declares the previous one.
+      run: |
+        git worktree add --detach "${RUNNER_TEMP}/tagged" "${TAG}"
+        python3 tools/release.py --tree "${RUNNER_TEMP}/tagged" build "${RUNNER_TEMP}/dist" \
+          --version "${{ steps.version.outputs.version }}"
+        ls -l "${RUNNER_TEMP}/dist"
+    - name: Write the version and regenerate the manifests, page and README on main
+      run: |
+        python3 tools/release.py sync \
+          --version "${{ steps.version.outputs.version }}" \
+          --news "${{ steps.news.outputs.news }}" \
+          --archives-from "${RUNNER_TEMP}/dist"
+    - name: Confirm nothing is left out of date
+      run: python3 tools/release.py check
+    - name: Run the add-on test suite
+      env:
+        PYTHONPATH: ${{ github.workspace }}/plugin.video.tidb:${{ github.workspace }}/tests
+      run: python3 -m unittest discover -s tests -t tests
+    - name: Commit the artifacts to main
+      id: commit
+      run: |
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        git add docs addons.xml addons.xml.md5 README.md plugin.video.tidb/addon.xml
+        if git diff --cached --quiet; then
+          echo "Artifacts were already current for ${TAG}."
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        git commit -m "chore(release): ${TAG}"
+        git push origin HEAD:main
+        echo "changed=true" >> "$GITHUB_OUTPUT"
+    - name: Ask GitHub Pages to rebuild
+      # A push made with GITHUB_TOKEN does not start a Pages build on its own, so the new
+      # docs/ would stay a 404 on the live site.
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh api --method POST "repos/${GITHUB_REPOSITORY}/pages/builds" >/dev/null \
+          || echo "::warning::could not request a Pages build — the poll below is the judge."
+    - name: Attach the archives to the release
+      # Before the Pages wait: the archives are built already, and a release with no zip is
+      # worse than a release whose site is a minute behind.
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        addon="$(python3 tools/release.py version)"
+        repository="$(python3 tools/release.py version --family repository.tidb.repo)"
+        gh release upload "${TAG}" \
+          "docs/plugin.video.tidb-${addon}.zip" \
+          "docs/repository.tidb.repo-${repository}.zip" \
+          --clobber
+    - name: Wait for the Pages site to serve the new zips
+      # The failure this job exists to catch: a published release whose download 404s.
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -eu
+        base="https://theintrodb.github.io/kodi-addon"
+        addon="$(python3 tools/release.py version)"
+        repository="$(python3 tools/release.py version --family repository.tidb.repo)"
+        urls="${base}/plugin.video.tidb-${addon}.zip ${base}/repository.tidb.repo-${repository}.zip ${base}/"
+        for attempt in $(seq 1 12); do
+          missing=''
+          for url in ${urls}; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -L "${url}" || echo 000)"
+            echo "attempt ${attempt}: ${code} ${url}"
+            [ "${code}" = "200" ] || missing="${missing} ${url}"
+          done
+          if [ -z "${missing}" ]; then
+            echo "::notice::Pages is serving every published archive for ${TAG}."
+            exit 0
+          fi
+          sleep 30
+        done
+        echo "::error::Pages is not serving:${missing} — check the Pages build for main."
+        exit 1
+    - name: Summarise
+      run: |
+        {
+          echo "### ${TAG}"
+          echo
+          echo "Artifacts committed to main: ${{ steps.commit.outputs.changed }}"
+          echo
+          for archive in docs/*.zip; do
+            echo "- \`${archive}\` ($(stat -c %s "${archive}") bytes, md5 $(md5sum "${archive}" | cut -d' ' -f1))"
+          done
+          echo "- \`addons.xml\` md5 $(cut -d' ' -f1 addons.xml.md5)"
+        } >> "$GITHUB_STEP_SUMMARY"

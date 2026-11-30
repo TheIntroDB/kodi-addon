@@ -1,0 +1,73 @@
+# Opens the draft release, so publishing one is the only step left.
+#
+# Runs on every push to main and proposes the next version from the commits since the last
+# tag (patch, minor or major per conventional commits). The tag is what names the release,
+# so it is the number everything else is generated from -- edit it on the draft before
+# publishing if the proposal is not what you want. Nothing else needs a version bump by
+# hand: release.yml writes the tag's version into the manifest and derives the rest.
+#
+# Does nothing when a draft already exists (there is one to publish) or when no commit since
+# the last tag touched the add-on (there is nothing to ship, and a draft per merge would be
+# noise -- in particular the `chore(release)` commit a publish leaves behind).
+
+name: Release draft
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-draft
+  cancel-in-progress: false
+jobs:
+  draft:
+    name: Draft release for the next version
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        # Tags decide the base version and the commit range, so they all have to be here.
+        fetch-depth: 0
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Work out the next version
+      id: next
+      # Exits 3 with a message, and sets no version, when nothing shipped since the tag.
+      run: |
+        if version="$(python3 tools/release.py next)"; then
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::No shipping change since the last release — no draft opened."
+        fi
+    - name: Is there already a draft to publish?
+      id: existing
+      if: steps.next.outputs.version != ''
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        drafts="$(gh release list --limit 100 --json isDraft --jq '[.[] | select(.isDraft)] | length')"
+        if [ "${drafts}" != "0" ]; then
+          echo "::notice::A draft release already exists — publish that one."
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+        elif gh release view "v${{ steps.next.outputs.version }}" >/dev/null 2>&1; then
+          echo "::notice::v${{ steps.next.outputs.version }} is already released."
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Create the draft release
+      if: steps.next.outputs.version != '' && steps.existing.outputs.exists == 'false'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: v${{ steps.next.outputs.version }}
+      run: |
+        gh release create "$TAG" \
+          --draft \
+          --title "$TAG" \
+          --target "$GITHUB_SHA" \
+          --generate-notes
+        echo "::notice::Drafted ${TAG} — edit the tag or the notes if you want, then publish it."
