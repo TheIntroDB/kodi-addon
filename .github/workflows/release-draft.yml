@@ -1,0 +1,67 @@
+# Opens the draft release for a version bump, so publishing is a click.
+#
+# The version in plugin.video.tidb/addon.xml is the source of truth: when it changes on
+# main, there is something to release. The draft is created with GitHub's generated notes
+# (commits and merged PRs since the previous tag) and carries no assets -- assets are built
+# and attached by release.yml the moment the draft is published, so what a user downloads
+# is always the zip built from the published commit.
+
+name: Release draft
+on:
+  push:
+    branches:
+      - main
+    # Only a manifest change can move the version; a docs or test commit cannot.
+    paths:
+      - 'plugin.video.tidb/addon.xml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  # Two bumps in quick succession must not race for the same draft.
+  group: release-draft
+  cancel-in-progress: false
+jobs:
+  draft:
+    name: Draft release for the manifest version
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        # Notes are generated against the previous tag, so the tags have to be there.
+        fetch-depth: 0
+    - name: Set up Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+    - name: Read the add-on version
+      id: version
+      run: echo "version=$(python3 tools/release.py version)" >> "$GITHUB_OUTPUT"
+    - name: Look for an existing release
+      id: existing
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if gh release view "v${{ steps.version.outputs.version }}" >/dev/null 2>&1; then
+          echo "A release for v${{ steps.version.outputs.version }} already exists (draft or published)."
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Report the artifacts that are out of date
+      # Not fatal: publishing regenerates them (release.yml). Worth seeing in the log all
+      # the same -- the usual cause is a version bump that came without a `sync`.
+      continue-on-error: true
+      run: python3 tools/release.py check
+    - name: Create the draft release
+      if: steps.existing.outputs.exists == 'false'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: v${{ steps.version.outputs.version }}
+      run: |
+        gh release create "$TAG" \
+          --draft \
+          --title "$TAG" \
+          --target "$GITHUB_SHA" \
+          --generate-notes
+        echo "::notice::Drafted $TAG — review the notes, then publish to ship it."
